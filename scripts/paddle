@@ -1,0 +1,517 @@
+#!/usr/bin/env bash
+# paddle — command-line tool for the Paddle Billing REST API.
+#
+# Auth is stored in the macOS Keychain (service: paddle-cli, account:
+# sandbox | production). Default environment is persisted in
+# $XDG_CONFIG_HOME/paddle-cli/env (falls back to ~/.config/paddle-cli/env).
+#
+# Run `paddle help` for usage.
+
+set -euo pipefail
+
+readonly PADDLE_CLI_VERSION="0.1.0"
+readonly KEYCHAIN_SERVICE="paddle-cli"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/paddle-cli"
+readonly ENV_FILE="$CONFIG_DIR/env"
+readonly SANDBOX_BASE="https://sandbox-api.paddle.com"
+readonly LIVE_BASE="https://api.paddle.com"
+readonly SANDBOX_KEYS_URL="https://sandbox-vendors.paddle.com/authentication-v2"
+readonly LIVE_KEYS_URL="https://vendors.paddle.com/authentication-v2"
+
+# --- helpers -----------------------------------------------------------------
+
+die() { echo "paddle: $*" >&2; exit 1; }
+warn() { echo "paddle: $*" >&2; }
+
+require_cmd() {
+  local cmd="$1" hint="$2"
+  command -v "$cmd" >/dev/null 2>&1 || die "missing dependency '$cmd'. Install: $hint"
+}
+
+require_cmd curl "built-in on macOS"
+require_cmd jq "brew install jq"
+require_cmd security "macOS built-in (this tool requires macOS)"
+
+ensure_config_dir() { mkdir -p "$CONFIG_DIR"; }
+
+# Environment resolution precedence:
+#   1. $PADDLE_ENV environment variable
+#   2. --env flag (parsed into $FLAG_ENV by caller)
+#   3. Contents of $ENV_FILE
+#   4. "sandbox"
+FLAG_ENV=""
+resolve_env() {
+  if [[ -n "${PADDLE_ENV:-}" ]]; then
+    printf '%s' "$PADDLE_ENV"
+  elif [[ -n "$FLAG_ENV" ]]; then
+    printf '%s' "$FLAG_ENV"
+  elif [[ -f "$ENV_FILE" ]]; then
+    cat "$ENV_FILE"
+  else
+    printf 'sandbox'
+  fi
+}
+
+validate_env() {
+  case "$1" in
+    sandbox|production) return 0 ;;
+    *) die "unknown environment '$1' (expected 'sandbox' or 'production')" ;;
+  esac
+}
+
+base_url_for() {
+  case "$1" in
+    sandbox) printf '%s' "$SANDBOX_BASE" ;;
+    production) printf '%s' "$LIVE_BASE" ;;
+  esac
+}
+
+keychain_get() {
+  local env="$1"
+  security find-generic-password \
+    -s "$KEYCHAIN_SERVICE" -a "$env" -w 2>/dev/null || return 1
+}
+
+keychain_set() {
+  local env="$1" value="$2"
+  security add-generic-password \
+    -s "$KEYCHAIN_SERVICE" -a "$env" -w "$value" -U >/dev/null
+}
+
+keychain_delete() {
+  local env="$1"
+  security delete-generic-password \
+    -s "$KEYCHAIN_SERVICE" -a "$env" >/dev/null 2>&1 || return 1
+}
+
+# Call the Paddle API. Uses the key for the currently-resolved env.
+# Usage: api_call <METHOD> <PATH> [JSON_BODY]
+api_call() {
+  local method="$1" path="$2" body="${3:-}"
+  local env token base url
+  env="$(resolve_env)"
+  validate_env "$env"
+  token="$(keychain_get "$env")" || die "no API key for env '$env'. Run: paddle auth login --env $env"
+  base="$(base_url_for "$env")"
+  url="$base$path"
+
+  local -a curl_args=(
+    -sS
+    -X "$method"
+    -H "Authorization: Bearer $token"
+    -H "Content-Type: application/json"
+    -H "Paddle-Version: 1"
+    -w $'\n__HTTP_STATUS__:%{http_code}'
+  )
+  [[ -n "$body" ]] && curl_args+=(-d "$body")
+
+  local response status json
+  response="$(curl "${curl_args[@]}" "$url")"
+  status="${response##*__HTTP_STATUS__:}"
+  json="${response%$'\n'__HTTP_STATUS__:*}"
+
+  if [[ "$status" -ge 400 ]]; then
+    warn "HTTP $status from $method $path"
+    echo "$json" | jq . >&2 2>/dev/null || echo "$json" >&2
+    exit 1
+  fi
+
+  echo "$json"
+}
+
+# --- auth --------------------------------------------------------------------
+
+cmd_auth_login() {
+  local env=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env) env="${2:-}"; shift 2 ;;
+      --env=*) env="${1#*=}"; shift ;;
+      -h|--help) cat <<'EOF'
+Usage: paddle auth login [--env sandbox|production]
+
+Prompts for a Paddle API key, verifies it against the Paddle API, and
+stores it in the macOS Keychain (service: paddle-cli).
+EOF
+        exit 0 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  if [[ -z "$env" ]]; then
+    printf 'Which environment? [sandbox/production]: ' >&2
+    read -r env </dev/tty
+  fi
+  validate_env "$env"
+
+  local keys_url
+  case "$env" in
+    sandbox) keys_url="$SANDBOX_KEYS_URL" ;;
+    production) keys_url="$LIVE_KEYS_URL" ;;
+  esac
+
+  cat >&2 <<EOF
+
+To create or find your API key, open:
+
+  $keys_url
+
+The key should start with "pdl_sdbx_apikey_" (sandbox) or "pdl_live_apikey_" (production).
+
+EOF
+
+  if [[ -t 0 ]]; then
+    printf 'Open the URL in your browser? [Y/n]: ' >&2
+    local ans; read -r ans </dev/tty
+    case "$ans" in ""|y|Y|yes) open "$keys_url" 2>/dev/null || true ;; esac
+  fi
+
+  printf '? Paste your Paddle API key (input hidden): ' >&2
+  local token
+  read -rs token </dev/tty
+  printf '\n' >&2
+  [[ -n "$token" ]] || die "empty key, aborted."
+
+  # Verify by calling /event-types (read-only, low-cost, available in both envs).
+  local base url response status
+  base="$(base_url_for "$env")"
+  url="$base/event-types"
+  printf 'Verifying key against %s ...\n' "$base" >&2
+
+  response="$(curl -sS \
+    -H "Authorization: Bearer $token" \
+    -H "Paddle-Version: 1" \
+    -w $'\n__HTTP_STATUS__:%{http_code}' \
+    "$url")"
+  status="${response##*__HTTP_STATUS__:}"
+
+  if [[ "$status" -ge 400 ]]; then
+    warn "verification failed (HTTP $status)."
+    echo "${response%$'\n'__HTTP_STATUS__:*}" | jq . >&2 2>/dev/null || true
+    die "key not saved."
+  fi
+
+  keychain_set "$env" "$token"
+  printf '\xe2\x9c\x93 Saved to macOS Keychain (service=%s, account=%s).\n' "$KEYCHAIN_SERVICE" "$env" >&2
+
+  # If this is the first env configured, make it the default.
+  ensure_config_dir
+  if [[ ! -f "$ENV_FILE" ]]; then
+    printf '%s' "$env" > "$ENV_FILE"
+    printf '\xe2\x9c\x93 Default environment set to %s.\n' "$env" >&2
+  fi
+}
+
+cmd_auth_status() {
+  local current
+  current="$(resolve_env)"
+  printf 'Default environment: %s\n' "$current"
+  printf '\n'
+  for env in sandbox production; do
+    if keychain_get "$env" >/dev/null 2>&1; then
+      printf '  [x] %-10s configured\n' "$env"
+    else
+      printf '  [ ] %-10s not configured\n' "$env"
+    fi
+  done
+}
+
+cmd_auth_logout() {
+  local env=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env) env="${2:-}"; shift 2 ;;
+      --env=*) env="${1#*=}"; shift ;;
+      -h|--help) echo "Usage: paddle auth logout [--env sandbox|production]"; exit 0 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  [[ -n "$env" ]] || env="$(resolve_env)"
+  validate_env "$env"
+
+  if keychain_delete "$env"; then
+    printf 'Removed Keychain entry for env=%s.\n' "$env" >&2
+  else
+    warn "no Keychain entry existed for env=$env (nothing to remove)."
+  fi
+}
+
+cmd_auth() {
+  [[ $# -gt 0 ]] || { cmd_auth_status; return; }
+  local sub="$1"; shift
+  case "$sub" in
+    login) cmd_auth_login "$@" ;;
+    status) cmd_auth_status "$@" ;;
+    logout) cmd_auth_logout "$@" ;;
+    *) die "unknown auth command: $sub (expected login|status|logout)" ;;
+  esac
+}
+
+# --- env ---------------------------------------------------------------------
+
+cmd_env() {
+  if [[ $# -eq 0 ]]; then
+    resolve_env; echo
+    return
+  fi
+  local target="$1"
+  validate_env "$target"
+  ensure_config_dir
+  printf '%s' "$target" > "$ENV_FILE"
+  printf 'Default environment set to %s.\n' "$target" >&2
+}
+
+# --- raw api -----------------------------------------------------------------
+
+cmd_api() {
+  [[ $# -ge 2 ]] || die "usage: paddle api <METHOD> <PATH> [<JSON_BODY>]"
+  local method="$1" path="$2" body="${3:-}"
+  [[ "$path" == /* ]] || die "path must start with / (e.g. /products)"
+  api_call "$method" "$path" "$body" | jq .
+}
+
+# --- resource helpers --------------------------------------------------------
+
+# Build /resource?foo=bar&baz=qux from remaining args of the form foo=bar.
+# Also accepts --foo=bar and --foo bar.
+build_query() {
+  local -a pairs=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --*=*) pairs+=("${1#--}"); shift ;;
+      --*)
+        local k="${1#--}"
+        [[ $# -ge 2 ]] || die "flag --$k requires a value"
+        pairs+=("$k=$2"); shift 2 ;;
+      *=*) pairs+=("$1"); shift ;;
+      *) die "unexpected arg: $1 (use key=value or --key value)" ;;
+    esac
+  done
+  [[ ${#pairs[@]} -eq 0 ]] && return 0
+  local IFS='&'
+  printf '?%s' "${pairs[*]}"
+}
+
+list_resource() {
+  local resource="$1"; shift
+  local qs; qs="$(build_query "$@")"
+  api_call GET "/${resource}${qs}" | jq '.data'
+}
+
+get_resource() {
+  local resource="$1" id="$2"
+  [[ -n "$id" ]] || die "usage: paddle $resource get <ID>"
+  api_call GET "/${resource}/${id}" | jq '.data'
+}
+
+create_resource() {
+  local resource="$1" body="$2"
+  [[ -n "$body" ]] || die "usage: paddle $resource create '<JSON>'"
+  echo "$body" | jq -e . >/dev/null 2>&1 || die "body is not valid JSON"
+  api_call POST "/${resource}" "$body" | jq '.data'
+}
+
+update_resource() {
+  local resource="$1" id="$2" body="$3"
+  [[ -n "$id" && -n "$body" ]] || die "usage: paddle $resource update <ID> '<JSON>'"
+  echo "$body" | jq -e . >/dev/null 2>&1 || die "body is not valid JSON"
+  api_call PATCH "/${resource}/${id}" "$body" | jq '.data'
+}
+
+# --- resource commands -------------------------------------------------------
+
+cmd_products() {
+  local sub="${1:-list}"; [[ $# -gt 0 ]] && shift || true
+  case "$sub" in
+    list) list_resource products "$@" ;;
+    get) get_resource products "${1:-}" ;;
+    create) create_resource products "${1:-}" ;;
+    update) update_resource products "${1:-}" "${2:-}" ;;
+    *) die "unknown products command: $sub (expected list|get|create|update)" ;;
+  esac
+}
+
+cmd_prices() {
+  local sub="${1:-list}"; [[ $# -gt 0 ]] && shift || true
+  case "$sub" in
+    list) list_resource prices "$@" ;;
+    get) get_resource prices "${1:-}" ;;
+    create) create_resource prices "${1:-}" ;;
+    update) update_resource prices "${1:-}" "${2:-}" ;;
+    *) die "unknown prices command: $sub (expected list|get|create|update)" ;;
+  esac
+}
+
+cmd_subscriptions() {
+  local sub="${1:-list}"; [[ $# -gt 0 ]] && shift || true
+  case "$sub" in
+    list) list_resource subscriptions "$@" ;;
+    get) get_resource subscriptions "${1:-}" ;;
+    cancel)
+      local id="${1:-}"; [[ -n "$id" ]] || die "usage: paddle subscriptions cancel <ID> [effective_from=next_billing_period|immediately]"
+      shift
+      local eff="next_billing_period"
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          effective_from=*) eff="${1#*=}"; shift ;;
+          *) die "unknown arg: $1" ;;
+        esac
+      done
+      api_call POST "/subscriptions/${id}/cancel" "{\"effective_from\":\"${eff}\"}" | jq '.data'
+      ;;
+    *) die "unknown subscriptions command: $sub (expected list|get|cancel)" ;;
+  esac
+}
+
+cmd_transactions() {
+  local sub="${1:-list}"; [[ $# -gt 0 ]] && shift || true
+  case "$sub" in
+    list) list_resource transactions "$@" ;;
+    get) get_resource transactions "${1:-}" ;;
+    *) die "unknown transactions command: $sub (expected list|get)" ;;
+  esac
+}
+
+cmd_customers() {
+  local sub="${1:-list}"; [[ $# -gt 0 ]] && shift || true
+  case "$sub" in
+    list) list_resource customers "$@" ;;
+    get) get_resource customers "${1:-}" ;;
+    create) create_resource customers "${1:-}" ;;
+    *) die "unknown customers command: $sub (expected list|get|create)" ;;
+  esac
+}
+
+cmd_discounts() {
+  local sub="${1:-list}"; [[ $# -gt 0 ]] && shift || true
+  case "$sub" in
+    list) list_resource discounts "$@" ;;
+    get) get_resource discounts "${1:-}" ;;
+    create) create_resource discounts "${1:-}" ;;
+    *) die "unknown discounts command: $sub (expected list|get|create)" ;;
+  esac
+}
+
+# --- help --------------------------------------------------------------------
+
+cmd_help() {
+  cat <<'EOF'
+paddle — CLI for the Paddle Billing API
+
+USAGE
+  paddle <command> [subcommand] [options]
+
+GLOBAL OPTIONS
+  --env sandbox|production    Override default environment for this call
+  -h, --help                  Show help for the current command
+  -v, --version               Print version
+
+AUTH
+  paddle auth login [--env E]         Interactive: opens Paddle dashboard,
+                                      prompts for API key, verifies, saves
+                                      to macOS Keychain.
+  paddle auth status                  Show default env + which envs have keys.
+  paddle auth logout [--env E]        Remove stored key from Keychain.
+
+ENVIRONMENT
+  paddle env                          Print current default env.
+  paddle env sandbox|production       Set default env (persisted).
+
+RAW API
+  paddle api <METHOD> <PATH> [JSON]   Raw call, e.g.:
+                                        paddle api GET /products
+                                        paddle api POST /products '{"name":"X","tax_category":"standard"}'
+
+RESOURCES
+  paddle products [list|get|create|update] ...
+  paddle prices [list|get|create|update] ...
+  paddle subscriptions [list|get|cancel] ...
+  paddle transactions [list|get] ...
+  paddle customers [list|get|create] ...
+  paddle discounts [list|get|create] ...
+
+  list accepts filter args as key=value or --key value pairs:
+    paddle products list status=active per_page=10
+    paddle subscriptions list customer_id=ctm_123
+
+EXAMPLES
+  # First-time setup
+  paddle auth login --env sandbox
+
+  # List products
+  paddle products list status=active
+
+  # Create a product
+  paddle products create '{
+    "name": "Percev Pro",
+    "tax_category": "standard",
+    "description": "Native macOS meeting recorder + AI"
+  }'
+
+  # Create a yearly price
+  paddle prices create '{
+    "product_id": "pro_01abc...",
+    "description": "Yearly",
+    "billing_cycle": {"interval":"year","frequency":1},
+    "trial_period": {"interval":"day","frequency":30},
+    "unit_price": {"amount":"7900","currency_code":"USD"}
+  }'
+
+  # Run against production just for this call
+  paddle --env production products list
+
+SECURITY
+  API keys are stored in the macOS Keychain
+  (service=paddle-cli, account=sandbox|production).
+  Never echoed, never written to plain files.
+
+LINKS
+  Paddle API docs:  https://developer.paddle.com/api-reference/overview
+  Sandbox keys:     https://sandbox-vendors.paddle.com/authentication-v2
+  Production keys:  https://vendors.paddle.com/authentication-v2
+EOF
+}
+
+# --- dispatcher --------------------------------------------------------------
+
+main() {
+  # Strip global --env / --env= before dispatching. Let -h / --help fall through
+  # to subcommands once a command word has been seen, so `paddle auth login --help`
+  # reaches cmd_auth_login instead of printing the top-level help.
+  local -a args=()
+  local seen_cmd=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env) FLAG_ENV="${2:-}"; shift 2 ;;
+      --env=*) FLAG_ENV="${1#*=}"; shift ;;
+      -v|--version)
+        (( seen_cmd == 0 )) && { echo "$PADDLE_CLI_VERSION"; exit 0; }
+        args+=("$1"); shift ;;
+      -h|--help)
+        (( seen_cmd == 0 )) && { cmd_help; exit 0; }
+        args+=("$1"); shift ;;
+      *) seen_cmd=1; args+=("$1"); shift ;;
+    esac
+  done
+
+  [[ ${#args[@]} -gt 0 ]] || { cmd_help; exit 0; }
+
+  local cmd="${args[0]}"
+  local rest=("${args[@]:1}")
+
+  case "$cmd" in
+    help) cmd_help ;;
+    auth) cmd_auth "${rest[@]+"${rest[@]}"}" ;;
+    env) cmd_env "${rest[@]+"${rest[@]}"}" ;;
+    api) cmd_api "${rest[@]+"${rest[@]}"}" ;;
+    products) cmd_products "${rest[@]+"${rest[@]}"}" ;;
+    prices) cmd_prices "${rest[@]+"${rest[@]}"}" ;;
+    subscriptions|subs) cmd_subscriptions "${rest[@]+"${rest[@]}"}" ;;
+    transactions|txns) cmd_transactions "${rest[@]+"${rest[@]}"}" ;;
+    customers) cmd_customers "${rest[@]+"${rest[@]}"}" ;;
+    discounts) cmd_discounts "${rest[@]+"${rest[@]}"}" ;;
+    *) die "unknown command: $cmd (try: paddle help)" ;;
+  esac
+}
+
+main "$@"
